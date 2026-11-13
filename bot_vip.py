@@ -78,6 +78,18 @@ controles = {}        # chat_id => True (on) o False (off)
 links = {}            # chat_id => link emitido, pendiente de ingreso
 activaciones = {}     # chat_id => alta confirmada y su vencimiento
 bloqueos = {}         # bloqueos por chat para no duplicar enlaces/respuestas
+consultas_estado = {}  # ultima respuesta a una consulta de estado por chat
+COOLDOWN_ESTADO = 120  # evita respuestas identicas seguidas
+MENSAJES_SIN_RESPUESTA = frozenset({
+    "ya", "ok", "okay", "oki", "vale", "listo", "gracias",
+    "muchas gracias", "dale", "bien", "entendido", "perfecto", "si",
+    "esta bien", "de acuerdo", "ok gracias", "ya gracias",
+})
+CONSULTAS_DE_ESTADO = frozenset({
+    "estado", "/estado", "mi estado", "estado de mi pago",
+    "mi pago", "como va mi pago", "como esta mi pago",
+    "estado del pago", "mi comprobante",
+})
 
 
 def leer_json(ruta, defecto=None):
@@ -631,7 +643,8 @@ async def gestionar_cliente(event):
             if es_imagen(event):
                 plan = estado.get("plan") if estado else None
                 if estado and estado.get("estado") == "revision":
-                    await enviar(event, "⏳ Tu comprobante ya está pendiente de revisión. No necesitas reenviarlo.")
+                    # El comprobante ya fue reconocido; no repetir confirmaciones
+                    # si el comprador vuelve a enviar la misma imagen.
                     return
                 if not estado:
                     await enviar(event, "📸 Recibí la imagen. Para asociar el pago, indícame primero qué plan VIP deseas: <code>/vip</code>.")
@@ -639,7 +652,12 @@ async def gestionar_cliente(event):
                 await mandar_recibido(event, plan)
                 fijar_estado(uid, "revision", plan)
                 return
-            if normalizar(texto) in ("/off", "off", "/on", "on", "/activate", "activate", "activar", "activate"):
+            texto_n = normalizar(texto)
+            # Las respuestas cortas son parte de la conversación con el asesor;
+            # no generar un mensaje nuevo por cada "ya", "ok" o "gracias".
+            if not texto_n or texto_n in MENSAJES_SIN_RESPUESTA:
+                return
+            if texto_n in ("/off", "off", "/on", "on", "/activate", "activate", "activar"):
                 await enviar(event, "ℹ️ Este comando es exclusivo del administrador. Usa <code>/vip</code> para consultar los planes.")
                 return
             # Primero se atiende una solicitud de QR o pago ya seleccionado.
@@ -660,18 +678,27 @@ async def gestionar_cliente(event):
             if pide_menu(texto):
                 await enviar(event, texto_planes())
                 return
-            if estado and estado.get("estado") == "activo":
-                await enviar(event, "✅ Tu acceso VIP ya está activo. Si necesitas ayuda, un asesor te responderá.")
+            if estado and estado.get("estado") in ("activo", "revision", "pendiente"):
+                # Tras un comprobante, el asesor puede conversar normalmente con
+                # la persona. Solo /estado (u otra consulta explicita) responde.
+                # El enfriamiento evita varios mensajes identicos seguidos.
+                if texto_n in CONSULTAS_DE_ESTADO:
+                    ahora = time.monotonic()
+                    if ahora - consultas_estado.get(uid, -COOLDOWN_ESTADO) >= COOLDOWN_ESTADO:
+                        consultas_estado[uid] = ahora
+                        if estado["estado"] == "activo":
+                            await enviar(event, "✅ Tu acceso VIP ya está activo. Si necesitas ayuda, un asesor te responderá.")
+                        elif estado["estado"] == "revision":
+                            await enviar(event, "⏳ Tu pago está en revisión. Un asesor confirmará la activación.")
+                        else:
+                            p = PLANES.get(estado.get("plan"))
+                            detalle = f" {p['nombre']} (S/ {p['precio']})" if p else ""
+                            await enviar(event, "📲 Ya te envié los datos de pago" + detalle + ". Envía el comprobante para su revisión, o escribe <code>QR</code> para volver a verlos.")
                 return
-            if estado and estado.get("estado") == "revision":
-                await enviar(event, "⏳ Tu pago está en revisión. Un asesor confirmará la activación.")
-                return
-            if estado and estado.get("estado") == "pendiente":
-                p = PLANES.get(estado.get("plan"))
-                detalle = f" {p['nombre']} (S/ {p['precio']})" if p else ""
-                await enviar(event, "📲 Ya te envié los datos de pago" + detalle + ". Envía el comprobante para su revisión, o escribe <code>QR</code> para volver a verlos.")
-                return
-            await enviar(event, texto_planes())
+            # Sin compra iniciada: contestar solo si solicitan el menú o ayuda.
+            # Evita convertir cualquier respuesta casual en publicidad VIP.
+            if texto_n in ("hola", "buenas", "buenos dias", "buenas tardes", "buenas noches", "ayuda", "/help"):
+                await enviar(event, texto_planes())
         except FloodWaitError as exc:
             logger.warning("FloodWait de %s: %s s", uid, exc.seconds)
             await asyncio.sleep(min(exc.seconds, 120))
