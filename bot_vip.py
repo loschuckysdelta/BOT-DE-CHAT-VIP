@@ -231,14 +231,29 @@ def preparar_qr():
 
 async def mandar_pago(event, uid, plan):
     p = PLANES[plan]
+    # Si falló la descarga al iniciar, se intenta recuperar el QR al comprar.
+    if not QR_ARCHIVO.is_file() or QR_ARCHIVO.stat().st_size == 0:
+        await asyncio.to_thread(preparar_qr)
+
+    qr_enviado = False
     if QR_ARCHIVO.is_file() and QR_ARCHIVO.stat().st_size > 0:
         try:
             await event.respond(file=str(QR_ARCHIVO))
+            qr_enviado = True
         except Exception as exc:
             logger.warning("No se pudo enviar QR local: %s", exc)
-            await enviar(event, "📲 QR de pago: " + escape(QR_URL))
-    else:
-        await enviar(event, "📲 QR de pago: " + escape(QR_URL))
+
+    if not qr_enviado:
+        try:
+            # Telegram también puede cargar una imagen desde su URL.
+            await event.respond(file=QR_URL)
+            qr_enviado = True
+        except Exception as exc:
+            logger.warning("No se pudo enviar QR desde URL: %s", exc)
+
+    if not qr_enviado:
+        await enviar(event, "📲 No pude adjuntar la imagen. QR de pago: " + escape(QR_URL))
+
     await enviar(event,
         "👑 <b>LOS CHUCKYS — DETALLES DE PAGO</b>\n\n"
         f"📦 <b>Plan:</b> {p['nombre']}\n"
@@ -627,9 +642,7 @@ async def gestionar_cliente(event):
             if normalizar(texto) in ("/off", "off", "/on", "on", "/activate", "activate", "activar", "activate"):
                 await enviar(event, "ℹ️ Este comando es exclusivo del administrador. Usa <code>/vip</code> para consultar los planes.")
                 return
-            if pide_menu(texto):
-                await enviar(event, texto_planes())
-                return
+            # Primero se atiende una solicitud de QR o pago ya seleccionado.
             if normalizar(texto) in ("qr", "/qr", "reenviar", "pagar"):
                 plan = estado.get("plan") if estado else None
                 if plan in PLANES:
@@ -637,9 +650,15 @@ async def gestionar_cliente(event):
                 else:
                     await enviar(event, texto_planes())
                 return
+            # IMPORTANTE: detectar el plan ANTES que la palabra 'VIP' active el menú.
+            # Ej.: "Hola, quiero comprar el plan VIP de 7 DÍAS por S/ 5. ¿Cómo puedo pagar?"
             plan = detectar_plan(texto)
             if plan:
                 await mandar_pago(event, uid, plan)
+                return
+            # Si no especifica un plan, /vip, precios, planes, etc. muestran el menú.
+            if pide_menu(texto):
+                await enviar(event, texto_planes())
                 return
             if estado and estado.get("estado") == "activo":
                 await enviar(event, "✅ Tu acceso VIP ya está activo. Si necesitas ayuda, un asesor te responderá.")
@@ -700,7 +719,7 @@ async def iniciar():
         try:
             await client.connect()
             if not await client.is_user_authorized():
-                logger.error("La sesion no existe: ejecuta python bot_vip_corregido.py --login")
+                logger.error("La sesion no existe: ejecuta python3 bot_vip.py --login")
                 return
             cuenta = await client.get_me()
             logger.info("LOSCHUCKYS VIP LISTO | cuenta=%s id=%s | /on /off /activate", cuenta.first_name, cuenta.id)
