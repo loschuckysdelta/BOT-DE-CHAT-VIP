@@ -76,14 +76,15 @@ client = TelegramClient(
     request_retries=5, timeout=20,
 )
 
-estados = {}             # chat_id => ultima seleccion de plan/pago
-controles = {}           # chat_id => True (on) o False (off)
-links = {}               # chat_id => link emitido, pendiente de ingreso
-activaciones = {}        # chat_id => alta confirmada y su vencimiento
-recordatorios_pago = {}  # chat_id => {"ultimo": epoch, "enviados": int}
-bloqueos = {}            # bloqueos por chat para no duplicar enlaces/respuestas
-consultas_estado = {}    # ultima respuesta a una consulta de estado por chat
-COOLDOWN_ESTADO = 120    # evita respuestas identicas seguidas
+estados = {}               # chat_id => ultima seleccion de plan/pago
+controles = {}             # chat_id => True (on) o False (off)
+links = {}                 # chat_id => link emitido, pendiente de ingreso
+activaciones = {}          # chat_id => alta confirmada y su vencimiento
+recordatorios_pago = {}    # chat_id => {"ultimo": epoch, "enviados": int}
+bloqueos = {}              # bloqueos por chat para respuestas/activaciones
+bloqueos_recordatorio = {} # bloqueos separados para recordatorios de pago
+consultas_estado = {}      # ultima respuesta a una consulta de estado por chat
+COOLDOWN_ESTADO = 120      # evita respuestas identicas seguidas
 MENSAJES_SIN_RESPUESTA = frozenset({
     "ya", "ok", "okay", "oki", "vale", "listo", "gracias",
     "muchas gracias", "dale", "bien", "entendido", "perfecto", "si",
@@ -305,8 +306,6 @@ async def mandar_pago(event, uid, plan):
         "📸 Cuando realices el pago, envía tu captura aquí para activar tu VIP."
     )
     fijar_estado(uid, "pendiente", plan)
-    # Programa un unico aviso futuro por si no paga; si ya habia uno y
-    # el cliente pidio el QR de nuevo, se reinicia el contador para ese nuevo envio.
     programar_recordatorio_unico(uid)
 
 
@@ -314,6 +313,7 @@ async def revisar_recordatorios_pago():
     if DELAY_RECORDATORIO_PAGO <= 0 or MAX_RECORDATORIOS_PAGO <= 0:
         return
     ahora = time.time()
+    pausa_flood = 0
     for uid, estado in list(estados.items()):
         if not isinstance(estado, dict):
             continue
@@ -334,7 +334,6 @@ async def revisar_recordatorios_pago():
             continue
 
         enviados = int(rec.get("enviados", 0) or 0)
-        # Si ya se envio el aviso unico, no volver a insistir.
         if enviados >= MAX_RECORDATORIOS_PAGO:
             continue
 
@@ -342,8 +341,8 @@ async def revisar_recordatorios_pago():
         if not base_tiempo or (ahora - base_tiempo) < DELAY_RECORDATORIO_PAGO:
             continue
 
-        bloqueo = bloqueos.setdefault(str(uid), asyncio.Lock())
-        async with bloqueo:
+        lock_rec = bloqueos_recordatorio.setdefault(str(uid), asyncio.Lock())
+        async with lock_rec:
             estado_actual_chk = estado_actual(uid)
             if not estado_actual_chk or estado_actual_chk.get("estado") != "pendiente":
                 recordatorios_pago.pop(str(uid), None)
@@ -374,7 +373,7 @@ async def revisar_recordatorios_pago():
                 logger.info("Aviso unico de pago enviado a chat=%s", uid)
             except FloodWaitError as exc:
                 logger.warning("FloodWait en aviso de pago para %s: %s s", uid, exc.seconds)
-                await asyncio.sleep(min(exc.seconds, 30))
+                pausa_flood = min(exc.seconds, 30)
                 break
             except Exception as exc:
                 logger.warning("No se pudo enviar aviso de pago a %s: %s", uid, exc)
@@ -383,6 +382,9 @@ async def revisar_recordatorios_pago():
                 guardar_datos()
 
         await asyncio.sleep(0.5)
+
+    if pausa_flood > 0:
+        await asyncio.sleep(pausa_flood)
 
 
 async def vigilar_recordatorios():
@@ -872,6 +874,3 @@ if __name__ == "__main__":
     except Exception:
         logger.exception("No se pudo iniciar el programa")
         sys.exit(1)
-```[cite: 1]
-
-Si quieres cambiar los **5 minutos** (`300`) a **2 minutos** (`120`) o **3 minutos** (`180`), solo modificas `DELAY_RECORDATORIO_PAGO`. ¿Te cuadra así o quieres ajustar el tiempo?
