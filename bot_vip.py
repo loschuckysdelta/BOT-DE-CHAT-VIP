@@ -44,8 +44,8 @@ RECORDATORIOS_ARCHIVO = BASE / "recordatorios_pago.json"
 VIGENCIA_PAGO = 7 * 86400
 VIGENCIA_LINK = 86400
 MONITOREO_SEGUNDOS = 300
-INTERVALO_RECORDATORIO_PAGO = 60  # Insiste cada 60 segundos (1 minuto)
-MAX_RECORDATORIOS_PAGO = 0       # 0 = insistir hasta que pague/envie captura
+DELAY_RECORDATORIO_PAGO = 300  # 5 minutos despues de enviar QR/datos de pago
+MAX_RECORDATORIOS_PAGO = 1     # Solo avisa 1 vez y luego ya no insiste
 RECONEXION_SEGUNDOS = 10
 ZONA_PERU = timezone(timedelta(hours=-5))  # Peru no utiliza horario de verano
 
@@ -76,14 +76,14 @@ client = TelegramClient(
     request_retries=5, timeout=20,
 )
 
-estados = {}            # chat_id => ultima seleccion de plan/pago
-controles = {}          # chat_id => True (on) o False (off)
-links = {}              # chat_id => link emitido, pendiente de ingreso
-activaciones = {}       # chat_id => alta confirmada y su vencimiento
-recordatorios_pago = {} # chat_id => {"ultimo": epoch, "enviados": int}
-bloqueos = {}           # bloqueos por chat para no duplicar enlaces/respuestas
-consultas_estado = {}   # ultima respuesta a una consulta de estado por chat
-COOLDOWN_ESTADO = 120   # evita respuestas identicas seguidas
+estados = {}             # chat_id => ultima seleccion de plan/pago
+controles = {}           # chat_id => True (on) o False (off)
+links = {}               # chat_id => link emitido, pendiente de ingreso
+activaciones = {}        # chat_id => alta confirmada y su vencimiento
+recordatorios_pago = {}  # chat_id => {"ultimo": epoch, "enviados": int}
+bloqueos = {}            # bloqueos por chat para no duplicar enlaces/respuestas
+consultas_estado = {}    # ultima respuesta a una consulta de estado por chat
+COOLDOWN_ESTADO = 120    # evita respuestas identicas seguidas
 MENSAJES_SIN_RESPUESTA = frozenset({
     "ya", "ok", "okay", "oki", "vale", "listo", "gracias",
     "muchas gracias", "dale", "bien", "entendido", "perfecto", "si",
@@ -155,7 +155,7 @@ def limpiar_recordatorio(uid):
         guardar_datos()
 
 
-def iniciar_recordatorio(uid):
+def programar_recordatorio_unico(uid):
     uid = str(uid)
     recordatorios_pago[uid] = {
         "ultimo": time.time(),
@@ -305,56 +305,55 @@ async def mandar_pago(event, uid, plan):
         "📸 Cuando realices el pago, envía tu captura aquí para activar tu VIP."
     )
     fijar_estado(uid, "pendiente", plan)
-    iniciar_recordatorio(uid)
+    # Programa un unico aviso futuro por si no paga; si ya habia uno y
+    # el cliente pidio el QR de nuevo, se reinicia el contador para ese nuevo envio.
+    programar_recordatorio_unico(uid)
 
 
 async def revisar_recordatorios_pago():
-    if INTERVALO_RECORDATORIO_PAGO <= 0:
+    if DELAY_RECORDATORIO_PAGO <= 0 or MAX_RECORDATORIOS_PAGO <= 0:
         return
     ahora = time.time()
     for uid, estado in list(estados.items()):
         if not isinstance(estado, dict):
             continue
-        # Solo insistir si sigue pendiente de pago/captura
         if estado.get("estado") != "pendiente":
             recordatorios_pago.pop(str(uid), None)
             continue
-        # Respetar /off en el chat
         if controles.get(str(uid), True) is False:
             continue
-        # Si ya tiene activación VIP confirmada, no insistir
         act = activaciones.get(str(uid))
         if isinstance(act, dict) and (act.get("permanente") or float(act.get("vence", 0) or 0) > ahora):
             fijar_estado(str(uid), "activo", estado.get("plan"))
             continue
-        # Verificar vigencia general del pago pendiente
         if estado_actual(uid) is None:
             continue
 
         rec = recordatorios_pago.get(str(uid))
         if not isinstance(rec, dict):
-            rec = {"ultimo": float(estado.get("fecha", ahora)), "enviados": 0}
-            recordatorios_pago[str(uid)] = rec
-
-        enviados = int(rec.get("enviados", 0) or 0)
-        if MAX_RECORDATORIOS_PAGO > 0 and enviados >= MAX_RECORDATORIOS_PAGO:
             continue
 
-        ultimo = float(rec.get("ultimo", 0) or 0)
-        if ahora - ultimo < INTERVALO_RECORDATORIO_PAGO:
+        enviados = int(rec.get("enviados", 0) or 0)
+        # Si ya se envio el aviso unico, no volver a insistir.
+        if enviados >= MAX_RECORDATORIOS_PAGO:
+            continue
+
+        base_tiempo = float(rec.get("ultimo", 0) or 0)
+        if not base_tiempo or (ahora - base_tiempo) < DELAY_RECORDATORIO_PAGO:
             continue
 
         bloqueo = bloqueos.setdefault(str(uid), asyncio.Lock())
         async with bloqueo:
-            # Revalidar dentro del lock por si acaba de pagar o enviar captura
             estado_actual_chk = estado_actual(uid)
             if not estado_actual_chk or estado_actual_chk.get("estado") != "pendiente":
                 recordatorios_pago.pop(str(uid), None)
                 continue
             if controles.get(str(uid), True) is False:
                 continue
-            rec = recordatorios_pago.get(str(uid), {"ultimo": ultimo, "enviados": enviados})
-            if time.time() - float(rec.get("ultimo", 0) or 0) < INTERVALO_RECORDATORIO_PAGO:
+            rec = recordatorios_pago.get(str(uid))
+            if not isinstance(rec, dict) or int(rec.get("enviados", 0) or 0) >= MAX_RECORDATORIOS_PAGO:
+                continue
+            if time.time() - float(rec.get("ultimo", 0) or 0) < DELAY_RECORDATORIO_PAGO:
                 continue
 
             plan = estado_actual_chk.get("plan")
@@ -363,25 +362,23 @@ async def revisar_recordatorios_pago():
             try:
                 await client.send_message(
                     int(uid),
-                    f"⏰ <b>LOS CHUCKYS — RECORDATORIO DE PAGO</b>\n\n"
-                    f"Amigo, sigue pendiente tu pago{detalle_plan} 👑\n"
-                    f"🏦 Cuenta: <code>{escape(NUMERO_CUENTA)}</code>\n"
-                    f"📲 Si necesitas ver el QR nuevamente, escribe <code>QR</code>.\n\n"
-                    f"📸 <b>Envía aquí la captura del pago</b> cuando lo realices para activar tu acceso.",
+                    f"👑 <b>LOS CHUCKYS</b>\n\n"
+                    f"Amigo, ¿deseas realizar el pago{detalle_plan}? 😊\n"
+                    f"Cuando gustes, envía aquí la captura del comprobante y te activamos.",
                     parse_mode="html",
                 )
                 rec["ultimo"] = time.time()
                 rec["enviados"] = int(rec.get("enviados", 0) or 0) + 1
                 recordatorios_pago[str(uid)] = rec
                 guardar_datos()
-                logger.info("Recordatorio de pago #%s enviado a chat=%s", rec["enviados"], uid)
+                logger.info("Aviso unico de pago enviado a chat=%s", uid)
             except FloodWaitError as exc:
-                logger.warning("FloodWait en recordatorio para %s: %s s", uid, exc.seconds)
+                logger.warning("FloodWait en aviso de pago para %s: %s s", uid, exc.seconds)
                 await asyncio.sleep(min(exc.seconds, 30))
                 break
             except Exception as exc:
-                logger.warning("No se pudo enviar recordatorio de pago a %s: %s", uid, exc)
-                rec["ultimo"] = time.time()
+                logger.warning("No se pudo enviar aviso de pago a %s: %s", uid, exc)
+                rec["enviados"] = MAX_RECORDATORIOS_PAGO
                 recordatorios_pago[str(uid)] = rec
                 guardar_datos()
 
@@ -395,8 +392,8 @@ async def vigilar_recordatorios():
         except asyncio.CancelledError:
             raise
         except Exception:
-            logger.exception("Error en el bucle de recordatorios de pago")
-        await asyncio.sleep(5)
+            logger.exception("Error en el bucle de recordatorio de pago")
+        await asyncio.sleep(10)
 
 
 async def mandar_recibido(event, plan):
@@ -877,5 +874,4 @@ if __name__ == "__main__":
         sys.exit(1)
 ```[cite: 1]
 
-### Detalle importante para producción
-Si en algún momento tienes varios compradores pendientes al mismo tiempo y notas que Telegram aplica `FloodWait` por enviar mensajes cada 60 segundos, basta con cambiar `INTERVALO_RECORDATORIO_PAGO = 60` a `120` o `180`. Si quieres que en cada recordatorio también vuelva a adjuntar la imagen del QR en vez de solo el texto con el comando `QR`, avísame y lo ajustamos.
+Si quieres cambiar los **5 minutos** (`300`) a **2 minutos** (`120`) o **3 minutos** (`180`), solo modificas `DELAY_RECORDATORIO_PAGO`. ¿Te cuadra así o quieres ajustar el tiempo?
