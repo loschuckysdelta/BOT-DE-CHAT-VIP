@@ -40,9 +40,12 @@ ESTADO_ARCHIVO = BASE / "estado_vip.json"
 CONTROL_ARCHIVO = BASE / "control_chats.json"
 LINKS_ARCHIVO = BASE / "links_vip.json"
 ACTIVACIONES_ARCHIVO = BASE / "activaciones_vip.json"
+RECORDATORIOS_ARCHIVO = BASE / "recordatorios_pago.json"
 VIGENCIA_PAGO = 7 * 86400
 VIGENCIA_LINK = 86400
 MONITOREO_SEGUNDOS = 300
+INTERVALO_RECORDATORIO_PAGO = 60  # Insiste cada 60 segundos (1 minuto)
+MAX_RECORDATORIOS_PAGO = 0       # 0 = insistir hasta que pague/envie captura
 RECONEXION_SEGUNDOS = 10
 ZONA_PERU = timezone(timedelta(hours=-5))  # Peru no utiliza horario de verano
 
@@ -73,13 +76,14 @@ client = TelegramClient(
     request_retries=5, timeout=20,
 )
 
-estados = {}          # chat_id => ultima seleccion de plan/pago
-controles = {}        # chat_id => True (on) o False (off)
-links = {}            # chat_id => link emitido, pendiente de ingreso
-activaciones = {}     # chat_id => alta confirmada y su vencimiento
-bloqueos = {}         # bloqueos por chat para no duplicar enlaces/respuestas
-consultas_estado = {}  # ultima respuesta a una consulta de estado por chat
-COOLDOWN_ESTADO = 120  # evita respuestas identicas seguidas
+estados = {}            # chat_id => ultima seleccion de plan/pago
+controles = {}          # chat_id => True (on) o False (off)
+links = {}              # chat_id => link emitido, pendiente de ingreso
+activaciones = {}       # chat_id => alta confirmada y su vencimiento
+recordatorios_pago = {} # chat_id => {"ultimo": epoch, "enviados": int}
+bloqueos = {}           # bloqueos por chat para no duplicar enlaces/respuestas
+consultas_estado = {}   # ultima respuesta a una consulta de estado por chat
+COOLDOWN_ESTADO = 120   # evita respuestas identicas seguidas
 MENSAJES_SIN_RESPUESTA = frozenset({
     "ya", "ok", "okay", "oki", "vale", "listo", "gracias",
     "muchas gracias", "dale", "bien", "entendido", "perfecto", "si",
@@ -120,14 +124,14 @@ def guardar_datos():
         escribir_json(CONTROL_ARCHIVO, controles)
         escribir_json(LINKS_ARCHIVO, links)
         escribir_json(ACTIVACIONES_ARCHIVO, activaciones)
+        escribir_json(RECORDATORIOS_ARCHIVO, recordatorios_pago)
     except OSError:
         logger.exception("No se pudieron guardar todos los archivos de estado")
 
 
 def cargar_datos():
-    # Compatible con estado_vip.json de la version anterior.
     viejos = leer_json(ESTADO_ARCHIVO)
-    viejos.pop("_sistema", None)  # No conservar el apagado global inseguro.
+    viejos.pop("_sistema", None)
     for uid, estado in viejos.items():
         if isinstance(estado, (int, float)):
             estado = {"fecha": float(estado), "estado": "pendiente", "plan": None}
@@ -136,15 +140,39 @@ def cargar_datos():
     controles.update({str(k): bool(v) for k, v in leer_json(CONTROL_ARCHIVO).items()})
     links.update(leer_json(LINKS_ARCHIVO))
     activaciones.update(leer_json(ACTIVACIONES_ARCHIVO))
+    for uid, rec in leer_json(RECORDATORIOS_ARCHIVO).items():
+        if isinstance(rec, dict):
+            recordatorios_pago[str(uid)] = {
+                "ultimo": float(rec.get("ultimo", 0) or 0),
+                "enviados": int(rec.get("enviados", 0) or 0),
+            }
+
+
+def limpiar_recordatorio(uid):
+    uid = str(uid)
+    if uid in recordatorios_pago:
+        recordatorios_pago.pop(uid, None)
+        guardar_datos()
+
+
+def iniciar_recordatorio(uid):
+    uid = str(uid)
+    recordatorios_pago[uid] = {
+        "ultimo": time.time(),
+        "enviados": 0,
+    }
+    guardar_datos()
 
 
 def estado_actual(uid):
-    estado = estados.get(str(uid))
+    uid = str(uid)
+    estado = estados.get(uid)
     if not isinstance(estado, dict):
         return None
     try:
         if estado.get("estado") != "activo" and time.time() - float(estado.get("fecha", 0)) >= VIGENCIA_PAGO:
-            estados.pop(str(uid), None)
+            estados.pop(uid, None)
+            recordatorios_pago.pop(uid, None)
             guardar_datos()
             return None
     except (TypeError, ValueError):
@@ -153,7 +181,10 @@ def estado_actual(uid):
 
 
 def fijar_estado(uid, nuevo, plan=None):
-    estados[str(uid)] = {"fecha": time.time(), "estado": nuevo, "plan": plan}
+    uid = str(uid)
+    estados[uid] = {"fecha": time.time(), "estado": nuevo, "plan": plan}
+    if nuevo in ("revision", "activo"):
+        recordatorios_pago.pop(uid, None)
     guardar_datos()
 
 
@@ -243,7 +274,6 @@ def preparar_qr():
 
 async def mandar_pago(event, uid, plan):
     p = PLANES[plan]
-    # Si falló la descarga al iniciar, se intenta recuperar el QR al comprar.
     if not QR_ARCHIVO.is_file() or QR_ARCHIVO.stat().st_size == 0:
         await asyncio.to_thread(preparar_qr)
 
@@ -257,7 +287,6 @@ async def mandar_pago(event, uid, plan):
 
     if not qr_enviado:
         try:
-            # Telegram también puede cargar una imagen desde su URL.
             await event.respond(file=QR_URL)
             qr_enviado = True
         except Exception as exc:
@@ -273,9 +302,101 @@ async def mandar_pago(event, uid, plan):
         "🏦 <b>TRANSFERENCIA BANCARIA</b>\n"
         f"Cuenta: <code>{escape(NUMERO_CUENTA)}</code>\n\n"
         "✅ Verifica el titular antes de transferir.\n"
-        "📸 Cuando realices el pago, envía tu comprobante para la revisión del asesor."
+        "📸 Cuando realices el pago, envía tu captura aquí para activar tu VIP."
     )
     fijar_estado(uid, "pendiente", plan)
+    iniciar_recordatorio(uid)
+
+
+async def revisar_recordatorios_pago():
+    if INTERVALO_RECORDATORIO_PAGO <= 0:
+        return
+    ahora = time.time()
+    for uid, estado in list(estados.items()):
+        if not isinstance(estado, dict):
+            continue
+        # Solo insistir si sigue pendiente de pago/captura
+        if estado.get("estado") != "pendiente":
+            recordatorios_pago.pop(str(uid), None)
+            continue
+        # Respetar /off en el chat
+        if controles.get(str(uid), True) is False:
+            continue
+        # Si ya tiene activación VIP confirmada, no insistir
+        act = activaciones.get(str(uid))
+        if isinstance(act, dict) and (act.get("permanente") or float(act.get("vence", 0) or 0) > ahora):
+            fijar_estado(str(uid), "activo", estado.get("plan"))
+            continue
+        # Verificar vigencia general del pago pendiente
+        if estado_actual(uid) is None:
+            continue
+
+        rec = recordatorios_pago.get(str(uid))
+        if not isinstance(rec, dict):
+            rec = {"ultimo": float(estado.get("fecha", ahora)), "enviados": 0}
+            recordatorios_pago[str(uid)] = rec
+
+        enviados = int(rec.get("enviados", 0) or 0)
+        if MAX_RECORDATORIOS_PAGO > 0 and enviados >= MAX_RECORDATORIOS_PAGO:
+            continue
+
+        ultimo = float(rec.get("ultimo", 0) or 0)
+        if ahora - ultimo < INTERVALO_RECORDATORIO_PAGO:
+            continue
+
+        bloqueo = bloqueos.setdefault(str(uid), asyncio.Lock())
+        async with bloqueo:
+            # Revalidar dentro del lock por si acaba de pagar o enviar captura
+            estado_actual_chk = estado_actual(uid)
+            if not estado_actual_chk or estado_actual_chk.get("estado") != "pendiente":
+                recordatorios_pago.pop(str(uid), None)
+                continue
+            if controles.get(str(uid), True) is False:
+                continue
+            rec = recordatorios_pago.get(str(uid), {"ultimo": ultimo, "enviados": enviados})
+            if time.time() - float(rec.get("ultimo", 0) or 0) < INTERVALO_RECORDATORIO_PAGO:
+                continue
+
+            plan = estado_actual_chk.get("plan")
+            p = PLANES.get(plan)
+            detalle_plan = f" del plan <b>{p['nombre']}</b> (<b>S/ {p['precio']}</b>)" if p else ""
+            try:
+                await client.send_message(
+                    int(uid),
+                    f"⏰ <b>LOS CHUCKYS — RECORDATORIO DE PAGO</b>\n\n"
+                    f"Amigo, sigue pendiente tu pago{detalle_plan} 👑\n"
+                    f"🏦 Cuenta: <code>{escape(NUMERO_CUENTA)}</code>\n"
+                    f"📲 Si necesitas ver el QR nuevamente, escribe <code>QR</code>.\n\n"
+                    f"📸 <b>Envía aquí la captura del pago</b> cuando lo realices para activar tu acceso.",
+                    parse_mode="html",
+                )
+                rec["ultimo"] = time.time()
+                rec["enviados"] = int(rec.get("enviados", 0) or 0) + 1
+                recordatorios_pago[str(uid)] = rec
+                guardar_datos()
+                logger.info("Recordatorio de pago #%s enviado a chat=%s", rec["enviados"], uid)
+            except FloodWaitError as exc:
+                logger.warning("FloodWait en recordatorio para %s: %s s", uid, exc.seconds)
+                await asyncio.sleep(min(exc.seconds, 30))
+                break
+            except Exception as exc:
+                logger.warning("No se pudo enviar recordatorio de pago a %s: %s", uid, exc)
+                rec["ultimo"] = time.time()
+                recordatorios_pago[str(uid)] = rec
+                guardar_datos()
+
+        await asyncio.sleep(0.5)
+
+
+async def vigilar_recordatorios():
+    while True:
+        try:
+            await revisar_recordatorios_pago()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Error en el bucle de recordatorios de pago")
+        await asyncio.sleep(5)
 
 
 async def mandar_recibido(event, plan):
@@ -334,7 +455,6 @@ def fecha_peru(epoch):
 
 
 async def registrar_link(chat_id, plan, enlace):
-    # Formato usado por la API VIP descrita para este proyecto.
     respuesta = await api(RUTA_REGISTRAR_LINK, "POST", {
         "invite_link": enlace, "plan": plan,
         "used": False, "chat_id": int(chat_id),
@@ -371,7 +491,7 @@ async def crear_enlace_unico(chat_id, plan):
 
 
 async def responder_activacion(event, argumento):
-    chat_id = str(event.chat_id)  # SIEMPRE es el comprador del chat, incluso al responder tu mensaje.
+    chat_id = str(event.chat_id)
     if not event.is_private or event.chat_id is None:
         return
     plan = interpretar_plan_admin(argumento)
@@ -392,6 +512,7 @@ async def responder_activacion(event, argumento):
 
     existente = activaciones.get(chat_id)
     if isinstance(existente, dict) and (existente.get("permanente") or float(existente.get("vence", 0) or 0) > time.time()):
+        limpiar_recordatorio(chat_id)
         await enviar(event, "ℹ️ <b>Este cliente ya tiene una membresía VIP activa.</b> No crearé un enlace duplicado.")
         return
 
@@ -414,7 +535,6 @@ async def responder_activacion(event, argumento):
         await registrar_link(chat_id, plan, enlace)
     except Exception as exc:
         logger.error("No se pudo registrar link %s en API: %s", chat_id, exc)
-        # No entregar un enlace que el sistema de vencimientos no pueda rastrear.
         await enviar(event,
             "❌ <b>No se pudo registrar el enlace en la API VIP.</b>\n"
             f"Detalle: <code>{escape(str(exc)[:250])}</code>\n"
@@ -449,7 +569,6 @@ async def marcar_ingreso(chat_id, usuario):
     registro = links.get(chat_id)
     if not isinstance(registro, dict) or registro.get("estado") != "pendiente":
         return
-    # Bloqueo compartido con el comando, evita activar dos veces por el mismo evento.
     bloqueo = bloqueos.setdefault(chat_id, asyncio.Lock())
     async with bloqueo:
         registro = links.get(chat_id)
@@ -462,14 +581,12 @@ async def marcar_ingreso(chat_id, usuario):
             respuesta = await activar_en_api(chat_id, registro, usuario)
         except Exception as exc:
             logger.error("El usuario %s ingreso, pero /api/vip/activate fallo: %s", chat_id, exc)
-            # Se deja pendiente para reintentar en el monitoreo.
             registro["error_api"] = str(exc)[:250]
             guardar_datos()
             return
         inicio = time.time()
         dias = PLANES[plan]["dias"]
         fecha_final = inicio + dias * 86400 if dias else None
-        # Si la API reporta un vencimiento verificable, se usa preferentemente.
         if isinstance(respuesta, dict):
             dato = respuesta.get("membership") or respuesta.get("data") or respuesta
             if isinstance(dato, dict) and dato.get("expiresAt") and dias:
@@ -505,7 +622,6 @@ async def _esta_en_grupo(grupo, chat_id):
         await client(functions.channels.GetParticipantRequest(channel=grupo, participant=int(chat_id)))
         return True
     except Exception as exc:
-        # No confundir una caida de red con 'no es participante'.
         if "UserNotParticipant" in type(exc).__name__ or "ParticipantIdInvalid" in type(exc).__name__:
             return False
         raise
@@ -519,7 +635,6 @@ async def revisar_ingresos():
     grupo = await grupo_entidad()
     for uid, registro in pendientes:
         try:
-            # No forzar reactivaciones al terminar el plazo del link.
             if not await _esta_en_grupo(grupo, uid):
                 continue
             usuario = await client.get_entity(int(uid))
@@ -543,7 +658,6 @@ async def revisar_vencimientos():
         try:
             if grupo is None:
                 grupo = await grupo_entidad()
-            # kick_participant quita el usuario de la superagrupacion.
             await client.kick_participant(grupo, int(uid))
             activaciones.pop(uid, None)
             guardar_datos()
@@ -557,8 +671,6 @@ async def revisar_vencimientos():
 
 
 async def verificar_api():
-    # Verificacion de conectividad no vinculante: las expulsiones se hacen
-    # desde las activaciones verificadas, no desde registros de otros grupos.
     try:
         valor = await api(RUTA_MEMBRESIAS)
         if isinstance(valor, dict):
@@ -589,6 +701,7 @@ async def gestionar_admin(event):
     uid = str(event.chat_id)
     if texto in ("/off", "off"):
         controles[uid] = False
+        recordatorios_pago.pop(uid, None)
         guardar_datos()
         await enviar(event, "🔕 <b>Respuestas automáticas DESACTIVADAS</b> solamente para este chat. Escribe <code>/on</code> para reactivarlas.")
         logger.info("OFF chat=%s", uid)
@@ -600,13 +713,11 @@ async def gestionar_admin(event):
         logger.info("ON chat=%s", uid)
         return
     m = re.fullmatch(r"/?(?:activate|activar|activa|activame)(?:\s+(.+))?", texto)
-    # La forma acentuada «actívate» se normaliza a «activate».
     if m:
         bloqueo = bloqueos.setdefault(uid, asyncio.Lock())
         async with bloqueo:
             await responder_activacion(event, (m.group(1) or "").strip())
         return
-    # /desactivate revoca acceso manualmente, no borra la evidencia de pago.
     if texto in ("/desactivate", "desactivate", "/desactivar", "desactivar"):
         registro = activaciones.get(uid)
         if not registro:
@@ -629,7 +740,6 @@ async def gestionar_cliente(event):
     if not event.is_private or event.out or event.chat_id is None:
         return
     uid = str(event.chat_id)
-    # Solo el administrador puede encender/apagar. Un cliente no puede usar esos comandos.
     if controles.get(uid, True) is False:
         return
     texto = (event.raw_text or "").strip()
@@ -643,8 +753,7 @@ async def gestionar_cliente(event):
             if es_imagen(event):
                 plan = estado.get("plan") if estado else None
                 if estado and estado.get("estado") == "revision":
-                    # El comprobante ya fue reconocido; no repetir confirmaciones
-                    # si el comprador vuelve a enviar la misma imagen.
+                    limpiar_recordatorio(uid)
                     return
                 if not estado:
                     await enviar(event, "📸 Recibí la imagen. Para asociar el pago, indícame primero qué plan VIP deseas: <code>/vip</code>.")
@@ -653,14 +762,11 @@ async def gestionar_cliente(event):
                 fijar_estado(uid, "revision", plan)
                 return
             texto_n = normalizar(texto)
-            # Las respuestas cortas son parte de la conversación con el asesor;
-            # no generar un mensaje nuevo por cada "ya", "ok" o "gracias".
             if not texto_n or texto_n in MENSAJES_SIN_RESPUESTA:
                 return
             if texto_n in ("/off", "off", "/on", "on", "/activate", "activate", "activar"):
                 await enviar(event, "ℹ️ Este comando es exclusivo del administrador. Usa <code>/vip</code> para consultar los planes.")
                 return
-            # Primero se atiende una solicitud de QR o pago ya seleccionado.
             if normalizar(texto) in ("qr", "/qr", "reenviar", "pagar"):
                 plan = estado.get("plan") if estado else None
                 if plan in PLANES:
@@ -668,20 +774,14 @@ async def gestionar_cliente(event):
                 else:
                     await enviar(event, texto_planes())
                 return
-            # IMPORTANTE: detectar el plan ANTES que la palabra 'VIP' active el menú.
-            # Ej.: "Hola, quiero comprar el plan VIP de 7 DÍAS por S/ 5. ¿Cómo puedo pagar?"
             plan = detectar_plan(texto)
             if plan:
                 await mandar_pago(event, uid, plan)
                 return
-            # Si no especifica un plan, /vip, precios, planes, etc. muestran el menú.
             if pide_menu(texto):
                 await enviar(event, texto_planes())
                 return
             if estado and estado.get("estado") in ("activo", "revision", "pendiente"):
-                # Tras un comprobante, el asesor puede conversar normalmente con
-                # la persona. Solo /estado (u otra consulta explicita) responde.
-                # El enfriamiento evita varios mensajes identicos seguidos.
                 if texto_n in CONSULTAS_DE_ESTADO:
                     ahora = time.monotonic()
                     if ahora - consultas_estado.get(uid, -COOLDOWN_ESTADO) >= COOLDOWN_ESTADO:
@@ -695,8 +795,6 @@ async def gestionar_cliente(event):
                             detalle = f" {p['nombre']} (S/ {p['precio']})" if p else ""
                             await enviar(event, "📲 Ya te envié los datos de pago" + detalle + ". Envía el comprobante para su revisión, o escribe <code>QR</code> para volver a verlos.")
                 return
-            # Sin compra iniciada: contestar solo si solicitan el menú o ayuda.
-            # Evita convertir cualquier respuesta casual en publicidad VIP.
             if texto_n in ("hola", "buenas", "buenos dias", "buenas tardes", "buenas noches", "ayuda", "/help"):
                 await enviar(event, texto_planes())
         except FloodWaitError as exc:
@@ -708,7 +806,6 @@ async def gestionar_cliente(event):
 
 @client.on(events.NewMessage)
 async def on_mensaje(event):
-    # Eventos salientes: unica cuenta autorizada para administrar.
     if event.out:
         await gestionar_admin(event)
     else:
@@ -743,6 +840,7 @@ async def iniciar():
         return
     while True:
         mantenimiento = None
+        recordatorios = None
         try:
             await client.connect()
             if not await client.is_user_authorized():
@@ -751,6 +849,7 @@ async def iniciar():
             cuenta = await client.get_me()
             logger.info("LOSCHUCKYS VIP LISTO | cuenta=%s id=%s | /on /off /activate", cuenta.first_name, cuenta.id)
             mantenimiento = asyncio.create_task(vigilar_vip())
+            recordatorios = asyncio.create_task(vigilar_recordatorios())
             await client.run_until_disconnected()
         except asyncio.CancelledError:
             raise
@@ -759,9 +858,10 @@ async def iniciar():
         except Exception:
             logger.exception("Conexion de Telegram interrumpida")
         finally:
-            if mantenimiento:
-                mantenimiento.cancel()
-                await asyncio.gather(mantenimiento, return_exceptions=True)
+            for tarea in (mantenimiento, recordatorios):
+                if tarea:
+                    tarea.cancel()
+                    await asyncio.gather(tarea, return_exceptions=True)
             await client.disconnect()
         logger.info("Reconexion en %s segundos", RECONEXION_SEGUNDOS)
         await asyncio.sleep(RECONEXION_SEGUNDOS)
@@ -775,3 +875,7 @@ if __name__ == "__main__":
     except Exception:
         logger.exception("No se pudo iniciar el programa")
         sys.exit(1)
+```[cite: 1]
+
+### Detalle importante para producción
+Si en algún momento tienes varios compradores pendientes al mismo tiempo y notas que Telegram aplica `FloodWait` por enviar mensajes cada 60 segundos, basta con cambiar `INTERVALO_RECORDATORIO_PAGO = 60` a `120` o `180`. Si quieres que en cada recordatorio también vuelva a adjuntar la imagen del QR en vez de solo el texto con el comando `QR`, avísame y lo ajustamos.
