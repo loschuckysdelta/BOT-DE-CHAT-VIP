@@ -23,10 +23,9 @@ from telethon.extensions import html
 API_ID = 34501633
 API_HASH = "cc60b8ad4b4e95ab0908e6ef379efc49"
 
-# ID del grupo VIP utilizado en una version previa del proyecto.
+# Grupo VIP de Telegram.
 # Debes ser administrador y poder crear invitaciones y expulsar usuarios.
 GRUPO_VIP = -1004361223083
-API_BASE = "https://bot-apis-zkmk.vercel.app"
 
 BASE = Path(__file__).resolve().parent
 SESION = BASE / "loschuckys_sesion"
@@ -522,7 +521,7 @@ async def responder_activacion(event, argumento):
     logger.info("Enlace entregado chat=%s plan=%s", chat_id, plan)
 
 
-async def marcar_ingreso(chat_id, usuario):
+async def marcar_ingreso(chat_id):
     chat_id = str(chat_id)
     registro = links.get(chat_id)
     if not isinstance(registro, dict) or registro.get("estado") != "pendiente":
@@ -568,17 +567,16 @@ async def _esta_en_grupo(grupo, chat_id):
 
 
 async def revisar_ingresos():
-    pendientes = [(uid, r) for uid, r in list(links.items())
+    pendientes = [uid for uid, r in links.items()
                   if isinstance(r, dict) and r.get("estado") == "pendiente"]
     if not pendientes:
         return
     grupo = await grupo_entidad()
-    for uid, registro in pendientes:
+    for uid in pendientes:
         try:
             if not await _esta_en_grupo(grupo, uid):
                 continue
-            usuario = await client.get_entity(int(uid))
-            await marcar_ingreso(uid, usuario)
+            await marcar_ingreso(uid)
         except Exception as exc:
             logger.warning("No se pudo comprobar ingreso de %s: %s", uid, exc)
 
@@ -765,10 +763,8 @@ async def on_union(event):
     if not (event.user_joined or event.user_added):
         return
     try:
-        usuarios = await event.get_users()
-        for usuario in usuarios:
-            if usuario is not None:
-                await marcar_ingreso(str(usuario.id), usuario)
+        for uid in event.user_ids:
+            await marcar_ingreso(uid)
     except Exception:
         logger.exception("Error al detectar ingreso en grupo VIP")
 
