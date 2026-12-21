@@ -3,18 +3,19 @@ import json
 import logging
 import os
 import re
+import secrets
 import sys
 import time
 import unicodedata
-import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from html import escape
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from telethon import TelegramClient, events, functions
-from telethon.errors import FloodWaitError
+from telethon import TelegramClient, events, functions, types
+from telethon.errors import FloodWaitError, RandomIdDuplicateError
+from telethon.extensions import html
 
 # ========================= CONFIGURACION ==============================
 # Se conservaron los identificadores de tu archivo original para que no
@@ -26,9 +27,6 @@ API_HASH = "cc60b8ad4b4e95ab0908e6ef379efc49"
 # Debes ser administrador y poder crear invitaciones y expulsar usuarios.
 GRUPO_VIP = -1004361223083
 API_BASE = "https://bot-apis-zkmk.vercel.app"
-RUTA_REGISTRAR_LINK = "/api/vip/links"
-RUTA_ACTIVAR = "/api/vip/activate"
-RUTA_MEMBRESIAS = "/api/vip"
 
 BASE = Path(__file__).resolve().parent
 SESION = BASE / "loschuckys_sesion"
@@ -41,6 +39,7 @@ CONTROL_ARCHIVO = BASE / "control_chats.json"
 LINKS_ARCHIVO = BASE / "links_vip.json"
 ACTIVACIONES_ARCHIVO = BASE / "activaciones_vip.json"
 RECORDATORIOS_ARCHIVO = BASE / "recordatorios_pago.json"
+BIENVENIDAS_ARCHIVO = BASE / "bienvenidas_vip.json"
 VIGENCIA_PAGO = 7 * 86400
 VIGENCIA_LINK = 86400
 MONITOREO_SEGUNDOS = 300
@@ -82,7 +81,8 @@ links = {}                 # chat_id => link emitido, pendiente de ingreso
 activaciones = {}          # chat_id => alta confirmada y su vencimiento
 recordatorios_pago = {}    # chat_id => {"ultimo": epoch, "enviados": int}
 bloqueos = {}              # bloqueos por chat para respuestas/activaciones
-bloqueos_recordatorio = {} # bloqueos separados para recordatorios de pago
+bienvenidas = {}            # clave por cuenta y usuario => entrega del menú
+cuenta_id = None
 consultas_estado = {}      # ultima respuesta a una consulta de estado por chat
 COOLDOWN_ESTADO = 120      # evita respuestas identicas seguidas
 MENSAJES_SIN_RESPUESTA = frozenset({
@@ -131,6 +131,18 @@ def guardar_datos():
 
 
 def cargar_datos():
+    # Un registro ilegible podría provocar que se vuelvan a enviar todos los menús.
+    if BIENVENIDAS_ARCHIVO.exists():
+        registro = json.loads(BIENVENIDAS_ARCHIVO.read_text(encoding="utf-8"))
+        if not isinstance(registro, dict) or any(
+            not isinstance(entrada, dict)
+            or type(entrada.get("mensaje")) is not int
+            or type(entrada.get("random_id")) is not int
+            or type(entrada.get("enviada")) is not bool
+            for entrada in registro.values()
+        ):
+            raise ValueError("Registro de bienvenidas inválido")
+        bienvenidas.update(registro)
     viejos = leer_json(ESTADO_ARCHIVO)
     viejos.pop("_sistema", None)
     for uid, estado in viejos.items():
@@ -158,11 +170,9 @@ def limpiar_recordatorio(uid):
 
 def programar_recordatorio_unico(uid):
     uid = str(uid)
-    recordatorios_pago[uid] = {
-        "ultimo": time.time(),
-        "enviados": 0,
-    }
-    guardar_datos()
+    if uid not in recordatorios_pago:
+        recordatorios_pago[uid] = {"ultimo": time.time(), "enviados": 0}
+        escribir_json(RECORDATORIOS_ARCHIVO, recordatorios_pago)
 
 
 def estado_actual(uid):
@@ -212,7 +222,7 @@ def detectar_plan(texto):
             encontrados.add(codigo)
     for codigo, p in PLANES.items():
         precio = p["precio"]
-        if re.search(rf"\bs\s*/\s*{precio}\b|\b{precio}\s*(?:soles|sol)\b", t):
+        if re.search(rf"\bs\s*/\s*{precio}\b(?![.,]\d)|(?<![\d.,]){precio}\s*(?:soles|sol)\b", t):
             encontrados.add(codigo)
     return next(iter(encontrados)) if len(encontrados) == 1 else None
 
@@ -232,7 +242,7 @@ def interpretar_plan_admin(argumento):
 
 def pide_menu(texto):
     t = normalizar(texto)
-    return bool(re.search(r"(^|\s)(/vip|vip|/start|planes?|precios?|tarifas?|costos?|menu)(\s|$)", t)
+    return bool(re.search(r"(^|\s)(/vip|/start|planes?|precios?|tarifas?|costos?|menu|vip)(?=\W|$)", t)
                 or "cuanto cuesta" in t or "que planes" in t)
 
 
@@ -257,6 +267,41 @@ def texto_planes():
 
 async def enviar(event, texto, **kwargs):
     return await event.respond(texto, parse_mode="html", **kwargs)
+
+
+async def enviar_bienvenida(event, uid):
+    clave = f"{cuenta_id}:{uid}"
+    registro = bienvenidas.get(clave)
+    if registro and registro["enviada"]:
+        return event.id == registro["mensaje"]
+
+    if registro is None:
+        registro = {
+            "mensaje": event.id,
+            "random_id": secrets.randbits(63) or 1,
+            "enviada": False,
+        }
+        bienvenidas[clave] = registro
+    # Persistir el identificador antes de cualquier intento y reutilizarlo tras un reinicio.
+    escribir_json(BIENVENIDAS_ARCHIVO, bienvenidas)
+    texto, entidades = html.parse(texto_planes())
+    try:
+        await client(functions.messages.SendMessageRequest(
+            peer=await event.get_input_chat(),
+            message=texto,
+            entities=entidades,
+            random_id=registro["random_id"],
+        ))
+    except RandomIdDuplicateError:
+        logger.info("Telegram ya procesó la bienvenida para chat=%s", uid)
+
+    registro["enviada"] = True
+    try:
+        escribir_json(BIENVENIDAS_ARCHIVO, bienvenidas)
+    except OSError:
+        registro["enviada"] = False
+        raise
+    return event.id == registro["mensaje"]
 
 
 def preparar_qr():
@@ -310,81 +355,57 @@ async def mandar_pago(event, uid, plan):
 
 
 async def revisar_recordatorios_pago():
-    if DELAY_RECORDATORIO_PAGO <= 0 or MAX_RECORDATORIOS_PAGO <= 0:
-        return
-    ahora = time.time()
-    pausa_flood = 0
-    for uid, estado in list(estados.items()):
-        if not isinstance(estado, dict):
+    for uid in list(recordatorios_pago):
+        rec = recordatorios_pago.get(uid)
+        if not rec or rec["enviados"] >= MAX_RECORDATORIOS_PAGO:
             continue
-        if estado.get("estado") != "pendiente":
-            recordatorios_pago.pop(str(uid), None)
+        if time.time() - rec["ultimo"] < DELAY_RECORDATORIO_PAGO:
             continue
-        if controles.get(str(uid), True) is False:
-            continue
-        act = activaciones.get(str(uid))
-        if isinstance(act, dict) and (act.get("permanente") or float(act.get("vence", 0) or 0) > ahora):
-            fijar_estado(str(uid), "activo", estado.get("plan"))
-            continue
-        if estado_actual(uid) is None:
-            continue
-
-        rec = recordatorios_pago.get(str(uid))
-        if not isinstance(rec, dict):
-            continue
-
-        enviados = int(rec.get("enviados", 0) or 0)
-        if enviados >= MAX_RECORDATORIOS_PAGO:
-            continue
-
-        base_tiempo = float(rec.get("ultimo", 0) or 0)
-        if not base_tiempo or (ahora - base_tiempo) < DELAY_RECORDATORIO_PAGO:
-            continue
-
-        lock_rec = bloqueos_recordatorio.setdefault(str(uid), asyncio.Lock())
-        async with lock_rec:
-            estado_actual_chk = estado_actual(uid)
-            if not estado_actual_chk or estado_actual_chk.get("estado") != "pendiente":
-                recordatorios_pago.pop(str(uid), None)
+        bloqueo = bloqueos.setdefault(uid, asyncio.Lock())
+        async with bloqueo:
+            rec = recordatorios_pago.get(uid)
+            if not rec or rec["enviados"] >= MAX_RECORDATORIOS_PAGO:
                 continue
-            if controles.get(str(uid), True) is False:
+            if time.time() - rec["ultimo"] < DELAY_RECORDATORIO_PAGO:
                 continue
-            rec = recordatorios_pago.get(str(uid))
-            if not isinstance(rec, dict) or int(rec.get("enviados", 0) or 0) >= MAX_RECORDATORIOS_PAGO:
+            estado = estado_actual(uid)
+            if not estado or estado.get("estado") != "pendiente" or controles.get(uid, True) is False:
                 continue
-            if time.time() - float(rec.get("ultimo", 0) or 0) < DELAY_RECORDATORIO_PAGO:
+            enlace = links.get(uid)
+            if enlace and enlace.get("estado") == "pendiente":
+                continue
+            act = activaciones.get(uid)
+            if act and (act.get("permanente") or float(act.get("vence") or 0) > time.time()):
                 continue
 
-            plan = estado_actual_chk.get("plan")
-            p = PLANES.get(plan)
-            detalle_plan = f" del plan <b>{p['nombre']}</b> (<b>S/ {p['precio']}</b>)" if p else ""
+            p = PLANES.get(estado.get("plan"))
+            if p is None:
+                continue
+            # Reservar el aviso antes de enviarlo para evitar insistir tras un fallo incierto.
+            rec["enviados"] = MAX_RECORDATORIOS_PAGO
             try:
+                escribir_json(RECORDATORIOS_ARCHIVO, recordatorios_pago)
+            except OSError:
+                rec["enviados"] = 0
+                raise
+            try:
+                usuario = await client.get_entity(int(uid))
+                if not isinstance(usuario, types.User) or usuario.bot or usuario.is_self:
+                    continue
                 await client.send_message(
-                    int(uid),
-                    f"👑 <b>LOS CHUCKYS</b>\n\n"
-                    f"Amigo, ¿deseas realizar el pago{detalle_plan}? 😊\n"
-                    f"Cuando gustes, envía aquí la captura del comprobante y te activamos.",
+                    usuario,
+                    f"¿Deseas realizar el pago del plan <b>{p['nombre']}</b> "
+                    f"(<b>S/ {p['precio']}</b>)? Si necesitas el QR y los datos de pago, "
+                    "responde <b>QR</b>. Si ya pagaste, puedes enviar el comprobante aquí.",
                     parse_mode="html",
                 )
-                rec["ultimo"] = time.time()
-                rec["enviados"] = int(rec.get("enviados", 0) or 0) + 1
-                recordatorios_pago[str(uid)] = rec
-                guardar_datos()
-                logger.info("Aviso unico de pago enviado a chat=%s", uid)
             except FloodWaitError as exc:
-                logger.warning("FloodWait en aviso de pago para %s: %s s", uid, exc.seconds)
-                pausa_flood = min(exc.seconds, 30)
-                break
-            except Exception as exc:
-                logger.warning("No se pudo enviar aviso de pago a %s: %s", uid, exc)
-                rec["enviados"] = MAX_RECORDATORIOS_PAGO
-                recordatorios_pago[str(uid)] = rec
-                guardar_datos()
-
-        await asyncio.sleep(0.5)
-
-    if pausa_flood > 0:
-        await asyncio.sleep(pausa_flood)
+                rec["enviados"] = 0
+                rec["ultimo"] = time.time() + exc.seconds - DELAY_RECORDATORIO_PAGO
+                escribir_json(RECORDATORIOS_ARCHIVO, recordatorios_pago)
+                return
+            except Exception:
+                logger.exception("No se pudo confirmar el aviso de pago para chat=%s", uid)
 
 
 async def vigilar_recordatorios():
@@ -415,59 +436,8 @@ async def mandar_recibido(event, plan):
     )
 
 
-def _http_api_sync(ruta, metodo="GET", datos=None):
-    url = API_BASE.rstrip("/") + ruta
-    body = json.dumps(datos, ensure_ascii=False).encode("utf-8") if datos is not None else None
-    req = urllib.request.Request(
-        url, data=body, method=metodo,
-        headers={"Accept": "application/json", "Content-Type": "application/json", "User-Agent": "LosChuckysVIP/2"},
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=12) as resp:
-            status = resp.status
-            contenido = resp.read(1_000_000).decode("utf-8", "replace").strip()
-    except urllib.error.HTTPError as exc:
-        detalle = exc.read(500).decode("utf-8", "replace")
-        raise RuntimeError(f"La API devolvio HTTP {exc.code}: {detalle}") from exc
-    except (urllib.error.URLError, TimeoutError) as exc:
-        raise RuntimeError(f"No se pudo conectar con la API: {exc}") from exc
-    try:
-        respuesta = json.loads(contenido) if contenido else {}
-    except json.JSONDecodeError as exc:
-        raise RuntimeError("La API no devolvio JSON valido") from exc
-    if not 200 <= status < 300:
-        raise RuntimeError(f"La API devolvio HTTP {status}")
-    if isinstance(respuesta, dict):
-        if respuesta.get("success") is False or respuesta.get("ok") is False:
-            raise RuntimeError(f"La API rechazo la solicitud: {str(respuesta)[:250]}")
-        if "error" in respuesta and respuesta["error"]:
-            raise RuntimeError(f"La API reporto error: {str(respuesta['error'])[:250]}")
-    return respuesta
-
-
-async def api(ruta, metodo="GET", datos=None):
-    return await asyncio.to_thread(_http_api_sync, ruta, metodo, datos)
-
-
 def fecha_peru(epoch):
     return datetime.fromtimestamp(float(epoch), ZONA_PERU).strftime("%d/%m/%Y %I:%M %p")
-
-
-async def registrar_link(chat_id, plan, enlace):
-    respuesta = await api(RUTA_REGISTRAR_LINK, "POST", {
-        "invite_link": enlace, "plan": plan,
-        "used": False, "chat_id": int(chat_id),
-    })
-    logger.info("Enlace registrado en API para chat=%s", chat_id)
-    return respuesta
-
-
-async def activar_en_api(chat_id, registro, usuario):
-    return await api(RUTA_ACTIVAR, "POST", {
-        "inviteLink": registro["enlace"],
-        "telegramUserId": int(chat_id),
-        "username": getattr(usuario, "username", None) or "",
-    })
 
 
 async def grupo_entidad():
@@ -530,24 +500,13 @@ async def responder_activacion(event, argumento):
         logger.exception("No se pudo generar el enlace para %s", chat_id)
         await enviar(event, "❌ <b>No se pudo crear el enlace VIP.</b> Revisa que la cuenta sea administradora del grupo y tenga permiso para crear enlaces. No se ha activado ninguna membresía.")
         return
-    try:
-        await registrar_link(chat_id, plan, enlace)
-    except Exception as exc:
-        logger.error("No se pudo registrar link %s en API: %s", chat_id, exc)
-        await enviar(event,
-            "❌ <b>No se pudo registrar el enlace en la API VIP.</b>\n"
-            f"Detalle: <code>{escape(str(exc)[:250])}</code>\n"
-            "No se ha entregado acceso. Comprueba /api/vip/links."
-        )
-        return
-
     expira = time.time() + VIGENCIA_LINK
     links[chat_id] = {
         "enlace": enlace, "plan": plan, "estado": "pendiente",
         "creado": time.time(), "expira_link": expira, "inicio": None,
     }
+    limpiar_recordatorio(chat_id)
     fijar_estado(chat_id, "pendiente", plan)
-    guardar_datos()
     p = PLANES[plan]
     await enviar(event,
         "👑 <b>LOS CHUCKYS — ACCESO VIP</b>\n\n"
@@ -576,27 +535,9 @@ async def marcar_ingreso(chat_id, usuario):
         plan = registro.get("plan")
         if plan not in PLANES:
             return
-        try:
-            respuesta = await activar_en_api(chat_id, registro, usuario)
-        except Exception as exc:
-            logger.error("El usuario %s ingreso, pero /api/vip/activate fallo: %s", chat_id, exc)
-            registro["error_api"] = str(exc)[:250]
-            guardar_datos()
-            return
         inicio = time.time()
         dias = PLANES[plan]["dias"]
         fecha_final = inicio + dias * 86400 if dias else None
-        if isinstance(respuesta, dict):
-            dato = respuesta.get("membership") or respuesta.get("data") or respuesta
-            if isinstance(dato, dict) and dato.get("expiresAt") and dias:
-                valor = dato["expiresAt"]
-                try:
-                    if isinstance(valor, (int, float)):
-                        fecha_final = float(valor) / (1000 if valor > 1e11 else 1)
-                    elif isinstance(valor, str):
-                        fecha_final = datetime.fromisoformat(valor.replace("Z", "+00:00")).timestamp()
-                except (ValueError, TypeError):
-                    logger.warning("expiresAt invalido de la API, se conserva calculo local")
         activaciones[chat_id] = {
             "plan": plan, "inicio": inicio, "vence": fecha_final,
             "permanente": dias is None, "enlace": registro["enlace"],
@@ -659,6 +600,8 @@ async def revisar_vencimientos():
                 grupo = await grupo_entidad()
             await client.kick_participant(grupo, int(uid))
             activaciones.pop(uid, None)
+            if estados.get(uid, {}).get("estado") == "activo":
+                estados.pop(uid, None)
             guardar_datos()
             logger.info("Membresia vencida: usuario %s expulsado del VIP", uid)
             try:
@@ -669,23 +612,11 @@ async def revisar_vencimientos():
             logger.exception("No se pudo expulsar el usuario VIP vencido %s", uid)
 
 
-async def verificar_api():
-    try:
-        valor = await api(RUTA_MEMBRESIAS)
-        if isinstance(valor, dict):
-            miembros = valor.get("memberships")
-            if isinstance(miembros, list):
-                logger.info("API VIP disponible; %s membresias consultables", len(miembros))
-    except Exception as exc:
-        logger.warning("Consulta API VIP fallida: %s", exc)
-
-
 async def vigilar_vip():
     while True:
         try:
             await revisar_ingresos()
             await revisar_vencimientos()
-            await verificar_api()
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -700,7 +631,6 @@ async def gestionar_admin(event):
     uid = str(event.chat_id)
     if texto in ("/off", "off"):
         controles[uid] = False
-        recordatorios_pago.pop(uid, None)
         guardar_datos()
         await enviar(event, "🔕 <b>Respuestas automáticas DESACTIVADAS</b> solamente para este chat. Escribe <code>/on</code> para reactivarlas.")
         logger.info("OFF chat=%s", uid)
@@ -713,9 +643,7 @@ async def gestionar_admin(event):
         return
     m = re.fullmatch(r"/?(?:activate|activar|activa|activame)(?:\s+(.+))?", texto)
     if m:
-        bloqueo = bloqueos.setdefault(uid, asyncio.Lock())
-        async with bloqueo:
-            await responder_activacion(event, (m.group(1) or "").strip())
+        await responder_activacion(event, (m.group(1) or "").strip())
         return
     if texto in ("/desactivate", "desactivate", "/desactivar", "desactivar"):
         registro = activaciones.get(uid)
@@ -730,8 +658,10 @@ async def gestionar_admin(event):
             await enviar(event, "❌ No se pudo quitar el acceso del grupo; la activación sigue guardada.")
             return
         activaciones.pop(uid, None)
+        if estados.get(uid, {}).get("estado") == "activo":
+            estados.pop(uid, None)
         guardar_datos()
-        await enviar(event, "✅ <b>Acceso VIP retirado</b> de este chat. Comprueba aparte la baja en tu API.")
+        await enviar(event, "✅ <b>Acceso VIP retirado</b> de este chat.")
         return
 
 
@@ -739,19 +669,21 @@ async def gestionar_cliente(event):
     if not event.is_private or event.out or event.chat_id is None:
         return
     uid = str(event.chat_id)
-    if controles.get(uid, True) is False:
-        return
     texto = (event.raw_text or "").strip()
     bloqueo = bloqueos.setdefault(uid, asyncio.Lock())
     async with bloqueo:
         try:
+            if controles.get(uid, True) is False:
+                return
             remitente = await event.get_sender()
-            if remitente and getattr(remitente, "bot", False):
+            if not isinstance(remitente, types.User) or remitente.bot or remitente.is_self or remitente.id == cuenta_id:
+                return
+            if await enviar_bienvenida(event, uid):
                 return
             estado = estado_actual(uid)
             if es_imagen(event):
                 plan = estado.get("plan") if estado else None
-                if estado and estado.get("estado") == "revision":
+                if estado and estado.get("estado") in ("revision", "activo"):
                     limpiar_recordatorio(uid)
                     return
                 if not estado:
@@ -766,15 +698,23 @@ async def gestionar_cliente(event):
             if texto_n in ("/off", "off", "/on", "on", "/activate", "activate", "activar"):
                 await enviar(event, "ℹ️ Este comando es exclusivo del administrador. Usa <code>/vip</code> para consultar los planes.")
                 return
-            if normalizar(texto) in ("qr", "/qr", "reenviar", "pagar"):
+            if texto_n.rstrip("?!.,") in ("no deseo pagar", "no quiero pagar", "no me interesa"):
+                if uid in recordatorios_pago:
+                    recordatorios_pago[uid]["enviados"] = MAX_RECORDATORIOS_PAGO
+                    guardar_datos()
+                return
+            if texto_n in ("qr", "/qr", "reenviar", "pagar"):
                 plan = estado.get("plan") if estado else None
                 if plan in PLANES:
                     await mandar_pago(event, uid, plan)
                 else:
                     await enviar(event, texto_planes())
                 return
+            if re.search(r"\bno\s+(?:quiero|deseo|voy a comprar)\b", texto_n):
+                return
+            consulta_precio = re.search(r"\b(?:precios?|tarifas?|costos?|cuanto cuesta)\b", texto_n)
             plan = detectar_plan(texto)
-            if plan:
+            if plan and not consulta_precio:
                 await mandar_pago(event, uid, plan)
                 return
             if pide_menu(texto):
@@ -794,11 +734,10 @@ async def gestionar_cliente(event):
                             detalle = f" {p['nombre']} (S/ {p['precio']})" if p else ""
                             await enviar(event, "📲 Ya te envié los datos de pago" + detalle + ". Envía el comprobante para su revisión, o escribe <code>QR</code> para volver a verlos.")
                 return
-            if texto_n in ("hola", "buenas", "buenos dias", "buenas tardes", "buenas noches", "ayuda", "/help"):
+            if texto_n in ("ayuda", "/help"):
                 await enviar(event, texto_planes())
         except FloodWaitError as exc:
             logger.warning("FloodWait de %s: %s s", uid, exc.seconds)
-            await asyncio.sleep(min(exc.seconds, 120))
         except Exception:
             logger.exception("Error al responder al usuario %s", uid)
 
@@ -806,7 +745,15 @@ async def gestionar_cliente(event):
 @client.on(events.NewMessage)
 async def on_mensaje(event):
     if event.out:
-        await gestionar_admin(event)
+        if not event.is_private or event.chat_id is None:
+            return
+        # Las respuestas salientes también generan eventos. Solo los comandos
+        # escritos en el chat necesitan competir por el bloqueo.
+        texto = normalizar(event.raw_text)
+        if not re.fullmatch(r"/?(?:on|off|desactivar|desactivate|activate|activar|activa|activame)(?:\s+.+)?", texto):
+            return
+        async with bloqueos.setdefault(str(event.chat_id), asyncio.Lock()):
+            await gestionar_admin(event)
     else:
         await gestionar_cliente(event)
 
@@ -827,6 +774,7 @@ async def on_union(event):
 
 
 async def iniciar():
+    global cuenta_id
     if API_ID <= 0 or not API_HASH:
         raise RuntimeError("Completa API_ID y API_HASH")
     cargar_datos()
@@ -846,6 +794,7 @@ async def iniciar():
                 logger.error("La sesion no existe: ejecuta python3 bot_vip.py --login")
                 return
             cuenta = await client.get_me()
+            cuenta_id = cuenta.id
             logger.info("LOSCHUCKYS VIP LISTO | cuenta=%s id=%s | /on /off /activate", cuenta.first_name, cuenta.id)
             mantenimiento = asyncio.create_task(vigilar_vip())
             recordatorios = asyncio.create_task(vigilar_recordatorios())
